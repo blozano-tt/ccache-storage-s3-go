@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 blozano-tt
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const defaultRegion = "us-east-1"
+
+type config struct {
+	IPCEndpoint string
+	Bucket      string
+	EndpointURL string
+	Region      string
+	Prefix      string
+	IdleTimeout time.Duration
+	Diagnostics []string
+}
+
+// parseConfig reads the helper configuration from the CRSH_* environment
+// variables that ccache sets when it spawns the helper.
+func parseConfig(logger *logger) (*config, error) {
+	ipcEndpoint := os.Getenv("CRSH_IPC_ENDPOINT")
+	if ipcEndpoint == "" {
+		return nil, fmt.Errorf("CRSH_IPC_ENDPOINT not set")
+	}
+	if runtime.GOOS == "windows" {
+		ipcEndpoint = `\\.\pipe\` + ipcEndpoint
+	}
+	logger.logf("IPC endpoint: %s", ipcEndpoint)
+
+	cfg := &config{
+		IPCEndpoint: ipcEndpoint,
+		Region:      defaultRegion,
+	}
+
+	urlStr := os.Getenv("CRSH_URL")
+	if urlStr == "" {
+		return nil, fmt.Errorf("CRSH_URL not set")
+	}
+	bucket, ok := strings.CutPrefix(urlStr, "s3://")
+	if !ok {
+		return nil, fmt.Errorf("CRSH_URL must be of the form s3://<bucket>, got %q", urlStr)
+	}
+	bucket = strings.Trim(bucket, "/")
+	if bucket == "" {
+		return nil, fmt.Errorf("CRSH_URL must contain a bucket name, got %q", urlStr)
+	}
+	cfg.Bucket = bucket
+	logger.logf("Bucket: %s", cfg.Bucket)
+
+	idleTimeout := os.Getenv("CRSH_IDLE_TIMEOUT")
+	if idleTimeout == "" {
+		idleTimeout = "0"
+	}
+	timeoutSecs, err := strconv.Atoi(idleTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CRSH_IDLE_TIMEOUT: %w", err)
+	}
+	cfg.IdleTimeout = time.Duration(timeoutSecs) * time.Second
+	logger.logf("Idle timeout: %s", cfg.IdleTimeout)
+
+	numAttr := os.Getenv("CRSH_NUM_ATTR")
+	if numAttr == "" {
+		numAttr = "0"
+	}
+	n, err := strconv.Atoi(numAttr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CRSH_NUM_ATTR: %w", err)
+	}
+	for i := 0; i < n; i++ {
+		key := os.Getenv(fmt.Sprintf("CRSH_ATTR_KEY_%d", i))
+		value := os.Getenv(fmt.Sprintf("CRSH_ATTR_VALUE_%d", i))
+		logger.logf("Attribute: %s=%s", key, value)
+
+		switch key {
+		case "endpoint_url":
+			cfg.EndpointURL = value
+		case "region":
+			if value != "" {
+				cfg.Region = value
+			}
+		case "prefix":
+			cfg.Prefix = strings.Trim(value, "/")
+		default:
+			cfg.Diagnostics = append(cfg.Diagnostics, fmt.Sprintf("warning: unknown attribute: %s", key))
+		}
+	}
+
+	for _, diag := range cfg.Diagnostics {
+		logger.logf("%s", diag)
+	}
+
+	return cfg, nil
+}

@@ -1,0 +1,43 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+
+    - name: Build all platforms
+      run: make build-all
+
+    - name: Run tests
+      run: go test ./...
+
+    - name: Check formatting
+      run: |
+        test -z "$(gofmt -l .)"
+
+  build-minimum:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v4
+
+    - name: Set up Go (minimum version)
+      uses: actions/setup-go@v6
+      with:
+        go-version: '1.24'
+
+    - name: Build all platforms
+      run: make build-all

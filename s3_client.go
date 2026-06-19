@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 blozano-tt
+
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithy "github.com/aws/smithy-go"
+)
+
+// s3Client implements the storage interface on top of an S3-compatible backend.
+type s3Client struct {
+	client *s3.Client
+	bucket string
+	prefix string
+	logger *logger
+}
+
+func newS3Client(cfg *config, logger *logger) (*s3Client, error) {
+	ctx := context.Background()
+
+	// Default credential chain: environment variables, shared config, and
+	// instance/container metadata are all picked up automatically.
+	loadOpts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithRegion(cfg.Region),
+	}
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
+	}
+
+	s3Opts := func(o *s3.Options) {
+		if cfg.EndpointURL != "" {
+			// Self-hosted backends (MinIO, Garage, Ceph) need a custom
+			// endpoint and path-style addressing.
+			o.BaseEndpoint = aws.String(cfg.EndpointURL)
+			o.UsePathStyle = true
+		}
+	}
+
+	return &s3Client{
+		client: s3.NewFromConfig(awsCfg, s3Opts),
+		bucket: cfg.Bucket,
+		prefix: cfg.Prefix,
+		logger: logger,
+	}, nil
+}
+
+// objectKey turns a binary cache key into an S3 object key. The key is hex
+// encoded and split as "ab/cdef..." (first two hex chars as a subdirectory) to
+// avoid hot prefixes and slow listings in a flat namespace. An optional prefix
+// is applied for sharing a bucket between projects.
+func (c *s3Client) objectKey(key []byte) string {
+	keyHex := hex.EncodeToString(key)
+
+	var path string
+	if len(keyHex) < 2 {
+		path = keyHex
+	} else {
+		path = keyHex[:2] + "/" + keyHex[2:]
+	}
+
+	if c.prefix == "" {
+		return path
+	}
+	return c.prefix + "/" + path
+}
+
+func (c *s3Client) exists(key []byte) (bool, error) {
+	objKey := c.objectKey(key)
+	c.logger.logf("HEAD s3://%s/%s", c.bucket, objKey)
+
+	_, err := c.client.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(objKey),
+	})
+	if err != nil {
+		if isNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (c *s3Client) get(key []byte) (io.ReadCloser, int64, bool, error) {
+	objKey := c.objectKey(key)
+	c.logger.logf("GET s3://%s/%s", c.bucket, objKey)
+
+	out, err := c.client.GetObject(context.Background(), &s3.GetObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(objKey),
+	})
+	if err != nil {
+		if isNotFound(err) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, err
+	}
+
+	size := int64(-1)
+	if out.ContentLength != nil {
+		size = *out.ContentLength
+	}
+	return out.Body, size, true, nil
+}
+
+func (c *s3Client) put(key []byte, value io.Reader, size int64, overwrite bool) (bool, error) {
+	objKey := c.objectKey(key)
+	c.logger.logf("PUT s3://%s/%s (%d bytes, overwrite=%v)", c.bucket, objKey, size, overwrite)
+
+	input := &s3.PutObjectInput{
+		Bucket:        aws.String(c.bucket),
+		Key:           aws.String(objKey),
+		Body:          value,
+		ContentLength: aws.Int64(size),
+	}
+	if !overwrite {
+		// Conditional create: fail if the object already exists. Supported by
+		// AWS S3 (2024+) and by MinIO/Garage.
+		input.IfNoneMatch = aws.String("*")
+	}
+
+	_, err := c.client.PutObject(context.Background(), input)
+	if err != nil {
+		if !overwrite && isPreconditionFailed(err) {
+			// The object already exists; treat as "not stored", not an error.
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (c *s3Client) remove(key []byte) (bool, error) {
+	objKey := c.objectKey(key)
+	c.logger.logf("DELETE s3://%s/%s", c.bucket, objKey)
+
+	// S3 DeleteObject is idempotent and does not report whether the object
+	// existed, so probe first to return an accurate NOOP vs OK to ccache.
+	existed, err := c.exists(key)
+	if err != nil {
+		return false, err
+	}
+
+	_, err = c.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+		Bucket: aws.String(c.bucket),
+		Key:    aws.String(objKey),
+	})
+	if err != nil {
+		return false, err
+	}
+	return existed, nil
+}
+
+// isNotFound reports whether an S3 error means the object/key is absent.
+func isNotFound(err error) bool {
+	var nsk *types.NoSuchKey
+	if errors.As(err, &nsk) {
+		return true
+	}
+	var nf *types.NotFound
+	if errors.As(err, &nf) {
+		return true
+	}
+	// HeadObject returns a generic API error with code "NotFound" or a 404.
+	return hasAPIErrorCode(err, "NotFound", "NoSuchKey") || hasHTTPStatus(err, 404)
+}
+
+// isPreconditionFailed reports whether a conditional PutObject failed because
+// the object already existed (HTTP 412).
+func isPreconditionFailed(err error) bool {
+	return hasAPIErrorCode(err, "PreconditionFailed") || hasHTTPStatus(err, 412)
+}
+
+func hasAPIErrorCode(err error, codes ...string) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	for _, code := range codes {
+		if strings.EqualFold(apiErr.ErrorCode(), code) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHTTPStatus(err error, status int) bool {
+	var respErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &respErr) {
+		return respErr.HTTPStatusCode() == status
+	}
+	return false
+}
