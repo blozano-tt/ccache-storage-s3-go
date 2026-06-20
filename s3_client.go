@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -40,6 +41,26 @@ type s3Client struct {
 func newS3Client(cfg *config, logger *logger) (*s3Client, error) {
 	ctx := context.Background()
 
+	// Log proxy environment so CI logs confirm whether Garage traffic bypasses
+	// the restricted proxy. NO_PROXY must contain garage.garage.svc.cluster.local
+	// (without http:// prefix) for Go's ProxyFromEnvironment to honour it.
+	logger.logf("HTTP_PROXY=%q HTTPS_PROXY=%q NO_PROXY=%q",
+		os.Getenv("HTTP_PROXY"), os.Getenv("HTTPS_PROXY"), os.Getenv("NO_PROXY"))
+
+	// Probe DNS + TCP reachability of the S3 endpoint before the AWS SDK takes
+	// over. This runs with the pure Go DNS resolver so the timeout is respected
+	// even when the cluster DNS is slow or unreachable. A failure here is logged
+	// but does not abort startup — S3 calls will still fail fast via the dialer.
+	if cfg.EndpointURL != "" {
+		probeEndpoint(cfg.EndpointURL, logger)
+	}
+
+	// Pure Go resolver: PreferGo=true bypasses cgo's getaddrinfo(3), which
+	// blocks the entire OS thread when DNS is slow. Go's built-in resolver runs
+	// in a goroutine and IS preemptible by context cancellation, so Dialer.Timeout
+	// and ResponseHeaderTimeout can actually fire.
+	goResolver := &net.Resolver{PreferGo: true}
+
 	// Explicit transport so every operation has bounded latency. Without this,
 	// the default transport has no ResponseHeaderTimeout, so a hung TCP
 	// connection to the S3 backend will block GetObject/PutObject forever.
@@ -48,6 +69,7 @@ func newS3Client(cfg *config, logger *logger) (*s3Client, error) {
 		DialContext: (&net.Dialer{
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
+			Resolver:  goResolver,
 		}).DialContext,
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          10,
@@ -62,12 +84,6 @@ func newS3Client(cfg *config, logger *logger) (*s3Client, error) {
 		awsconfig.WithRegion(cfg.Region),
 		awsconfig.WithHTTPClient(&http.Client{Transport: transport}),
 	}
-
-	// Log proxy environment so CI logs confirm whether Garage traffic bypasses
-	// the restricted proxy. NO_PROXY must contain garage.garage.svc.cluster.local
-	// (without http:// prefix) for Go's ProxyFromEnvironment to honour it.
-	logger.logf("HTTP_PROXY=%q HTTPS_PROXY=%q NO_PROXY=%q",
-		os.Getenv("HTTP_PROXY"), os.Getenv("HTTPS_PROXY"), os.Getenv("NO_PROXY"))
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
@@ -283,4 +299,52 @@ func s3Result(err error) string {
 		return "ok"
 	}
 	return err.Error()
+}
+
+// probeEndpoint performs a DNS lookup and TCP dial against the S3 endpoint using
+// the pure Go resolver. Results are logged so CI runs show exactly where
+// connectivity fails (DNS vs TCP) and how long each stage takes.
+func probeEndpoint(endpointURL string, logger *logger) {
+	u, err := url.Parse(endpointURL)
+	if err != nil {
+		logger.logf("probe: cannot parse endpoint URL %q: %v", endpointURL, err)
+		return
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+
+	resolver := &net.Resolver{PreferGo: true}
+
+	// DNS probe — 10 s hard limit via pure Go resolver (cancellable).
+	dnsCtx, dnsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dnsCancel()
+	t0 := time.Now()
+	addrs, dnsErr := resolver.LookupHost(dnsCtx, host)
+	dnsDur := time.Since(t0)
+	if dnsErr != nil {
+		logger.logf("probe: DNS lookup %q: FAILED in %v: %v", host, dnsDur, dnsErr)
+		return
+	}
+	logger.logf("probe: DNS lookup %q: OK in %v → %v", host, dnsDur, addrs)
+
+	// TCP probe — 10 s hard limit; uses the resolved IP directly.
+	dialer := &net.Dialer{Timeout: 10 * time.Second, Resolver: resolver}
+	tcpCtx, tcpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer tcpCancel()
+	t1 := time.Now()
+	conn, tcpErr := dialer.DialContext(tcpCtx, "tcp", net.JoinHostPort(host, port))
+	tcpDur := time.Since(t1)
+	if tcpErr != nil {
+		logger.logf("probe: TCP dial %s:%s: FAILED in %v: %v", host, port, tcpDur, tcpErr)
+		return
+	}
+	conn.Close()
+	logger.logf("probe: TCP dial %s:%s: OK in %v", host, port, tcpDur)
 }

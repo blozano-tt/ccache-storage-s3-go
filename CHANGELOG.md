@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.5] - 2026-06-20
+
+### Fixed
+
+- Use Go's pure DNS resolver (`net.Resolver{PreferGo: true}`) in the HTTP
+  transport's `net.Dialer`. The default resolver on Linux uses cgo's
+  `getaddrinfo(3)`, which blocks the entire OS thread during DNS lookups —
+  Go's goroutine scheduler and all timer/context cancellations are completely
+  ineffective while a cgo call is in flight. This caused
+  `context.WithTimeout(30s)`, `ResponseHeaderTimeout: 10s`, and
+  `Dialer.Timeout: 15s` to silently fail when `garage.garage.svc.cluster.local`
+  DNS was slow or unreachable, resulting in `GetObject` hanging for 21+ minutes.
+  With `PreferGo: true`, DNS resolution runs in a goroutine, is fully
+  preemptible, and the 15-second dial timeout now fires correctly.
+
+### Added
+
+- Startup connectivity probe: on launch the helper resolves the S3 endpoint
+  hostname and dials a TCP connection using the pure Go resolver with a 10-second
+  timeout, then logs the result and elapsed time for both stages. This makes it
+  immediately visible in CI logs whether DNS or TCP is the failure point, and
+  confirms the pre-existing connection is good before the first CRSH request
+  arrives.
+
 ## [0.1.4] - 2026-06-20
 
 ### Added
