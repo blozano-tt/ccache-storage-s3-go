@@ -85,6 +85,17 @@ func (s *ipcServer) acceptLoop() {
 func (s *ipcServer) handleConnection(conn net.Conn) {
 	defer conn.Close()
 
+	// Recover from any panic on this connection goroutine. Without this, a
+	// single panic (e.g. an unexpected nil dereference deep in a handler or the
+	// AWS SDK transport) would unwind past the goroutine and take the whole
+	// helper process down, killing the server after one bad request. Contain it
+	// to the offending connection instead.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.logf("Recovered from panic in connection handler: %v", r)
+		}
+	}()
+
 	writer := bufio.NewWriterSize(conn, ipcBufferSize)
 
 	if err := writeGreeting(writer); err != nil {

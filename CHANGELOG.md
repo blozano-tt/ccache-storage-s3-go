@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.2] - 2026-06-20
+
+### Fixed
+
+- Buffer the `GET` response body with `io.ReadAll` before streaming it to the
+  CRSH socket. The body returned by `GetObject` is a live, unseekable HTTP
+  response stream; copying it directly meant a mid-copy read error surfaced
+  only after the OK + length header had been written, desyncing the protocol
+  and crashing the helper after the first cache read. Mirrors the PUT-side
+  buffering fix from 0.1.1.
+- Recover from panics on each connection goroutine so a single bad request can
+  no longer take down the whole helper process.
+
+## [0.1.1] - 2026-06-20
+
+### Fixed
+
+- Buffer the `PUT` request body into a seekable reader so the AWS SDK can
+  compute the SigV4 payload hash over plain HTTP (e.g. Garage/MinIO without
+  TLS).
+
 ## [0.1.0] - 2026-06-19
 
 ### Added

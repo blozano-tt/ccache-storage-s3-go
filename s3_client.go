@@ -110,11 +110,21 @@ func (c *s3Client) get(key []byte) (io.ReadCloser, int64, bool, error) {
 		return nil, 0, false, err
 	}
 
-	size := int64(-1)
-	if out.ContentLength != nil {
-		size = *out.ContentLength
+	// Buffer the response body. out.Body is a live, unseekable HTTP response
+	// stream tied to the AWS SDK transport; streaming it straight to the CRSH
+	// socket means a mid-copy read error (reset connection, short read, a
+	// ContentLength that disagrees with the bytes on the wire) surfaces only
+	// after the OK+length header has already been written, desyncing the
+	// protocol and potentially crashing the server. Read it fully up front so
+	// any error is handled cleanly before we respond, and the reported length
+	// always matches the payload. Mirrors the PUT-side buffering from v0.1.1.
+	defer out.Body.Close()
+	buf, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("failed to read get body: %w", err)
 	}
-	return out.Body, size, true, nil
+
+	return io.NopCloser(bytes.NewReader(buf)), int64(len(buf)), true, nil
 }
 
 func (c *s3Client) put(key []byte, value io.Reader, size int64, overwrite bool) (bool, error) {

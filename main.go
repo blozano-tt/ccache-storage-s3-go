@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-const version = "0.1.0"
+const version = "0.1.2"
 
 const helpText = `This is a ccache S3 storage helper, usually started automatically by ccache
 when needed. More information here: https://ccache.dev/storage-helpers.html
