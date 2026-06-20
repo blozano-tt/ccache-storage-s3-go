@@ -75,6 +75,7 @@ func parseConfig(logger *logger) (*config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid CRSH_NUM_ATTR: %w", err)
 	}
+	logger.logf("CRSH_NUM_ATTR=%s (parsed n=%d)", os.Getenv("CRSH_NUM_ATTR"), n)
 	for i := 0; i < n; i++ {
 		key := os.Getenv(fmt.Sprintf("CRSH_ATTR_KEY_%d", i))
 		value := os.Getenv(fmt.Sprintf("CRSH_ATTR_VALUE_%d", i))
@@ -91,6 +92,25 @@ func parseConfig(logger *logger) (*config, error) {
 			cfg.Prefix = strings.Trim(value, "/")
 		default:
 			cfg.Diagnostics = append(cfg.Diagnostics, fmt.Sprintf("warning: unknown attribute: %s", key))
+		}
+	}
+
+	// Fallback: if endpoint_url was not delivered via CRSH attrs (observed symptom: helper
+	// hits s3.amazonaws.com with HTTP 301 redirect), check standard AWS endpoint env vars.
+	if cfg.EndpointURL == "" {
+		if v := os.Getenv("AWS_ENDPOINT_URL_S3"); v != "" {
+			cfg.EndpointURL = v
+			logger.logf("WARNING: endpoint_url not received via CRSH attrs; falling back to AWS_ENDPOINT_URL_S3=%s", v)
+		} else if v := os.Getenv("AWS_ENDPOINT_URL"); v != "" {
+			cfg.EndpointURL = v
+			logger.logf("WARNING: endpoint_url not received via CRSH attrs; falling back to AWS_ENDPOINT_URL=%s", v)
+		}
+	}
+	// Fallback: if prefix was not delivered via CRSH attrs, check CCACHE_S3_PREFIX.
+	if cfg.Prefix == "" {
+		if v := os.Getenv("CCACHE_S3_PREFIX"); v != "" {
+			cfg.Prefix = strings.Trim(v, "/")
+			logger.logf("WARNING: prefix not received via CRSH attrs; falling back to CCACHE_S3_PREFIX=%s", cfg.Prefix)
 		}
 	}
 
