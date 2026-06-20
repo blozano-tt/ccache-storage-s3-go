@@ -10,7 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -18,6 +21,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithy "github.com/aws/smithy-go"
 )
+
+// s3OpTimeout bounds each individual S3 API call end-to-end (headers + body).
+// ResponseHeaderTimeout on the transport handles the "connected but no headers"
+// case; this context timeout covers the full round-trip so a slow body read
+// cannot block the CRSH connection indefinitely.
+const s3OpTimeout = 30 * time.Second
 
 // s3Client implements the storage interface on top of an S3-compatible backend.
 type s3Client struct {
@@ -30,10 +39,27 @@ type s3Client struct {
 func newS3Client(cfg *config, logger *logger) (*s3Client, error) {
 	ctx := context.Background()
 
+	// Explicit transport so every operation has bounded latency. Without this,
+	// the default transport has no ResponseHeaderTimeout, so a hung TCP
+	// connection to the S3 backend will block GetObject/PutObject forever.
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+
 	// Default credential chain: environment variables, shared config, and
 	// instance/container metadata are all picked up automatically.
 	loadOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cfg.Region),
+		awsconfig.WithHTTPClient(&http.Client{Transport: transport}),
 	}
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
@@ -82,7 +108,10 @@ func (c *s3Client) exists(key []byte) (bool, error) {
 	objKey := c.objectKey(key)
 	c.logger.logf("HEAD s3://%s/%s", c.bucket, objKey)
 
-	_, err := c.client.HeadObject(context.Background(), &s3.HeadObjectInput{
+	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
+	defer cancel()
+
+	_, err := c.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(objKey),
 	})
@@ -99,7 +128,10 @@ func (c *s3Client) get(key []byte) (io.ReadCloser, int64, bool, error) {
 	objKey := c.objectKey(key)
 	c.logger.logf("GET s3://%s/%s", c.bucket, objKey)
 
-	out, err := c.client.GetObject(context.Background(), &s3.GetObjectInput{
+	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
+	defer cancel()
+
+	out, err := c.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(objKey),
 	})
@@ -150,7 +182,10 @@ func (c *s3Client) put(key []byte, value io.Reader, size int64, overwrite bool) 
 		input.IfNoneMatch = aws.String("*")
 	}
 
-	_, err = c.client.PutObject(context.Background(), input)
+	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
+	defer cancel()
+
+	_, err = c.client.PutObject(ctx, input)
 	if err != nil {
 		if !overwrite && isPreconditionFailed(err) {
 			// The object already exists; treat as "not stored", not an error.
@@ -172,7 +207,10 @@ func (c *s3Client) remove(key []byte) (bool, error) {
 		return false, err
 	}
 
-	_, err = c.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+	delCtx, delCancel := context.WithTimeout(context.Background(), s3OpTimeout)
+	defer delCancel()
+
+	_, err = c.client.DeleteObject(delCtx, &s3.DeleteObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(objKey),
 	})

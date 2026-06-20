@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.3] - 2026-06-20
+
+### Fixed
+
+- Add a custom HTTP transport with `ResponseHeaderTimeout: 10s` and
+  `DialContext` timeout (15s) so a hung TCP connection to the S3 backend no
+  longer blocks the helper process indefinitely. Without this, a single
+  unresponsive `GetObject` call with `context.Background()` caused all 222 CRSH
+  requests to block for the lifetime of the build step.
+- Wrap every S3 API call (`GetObject`, `PutObject`, `HeadObject`, `DeleteObject`)
+  in a `context.WithTimeout` (30 s) so the full round-trip — including body
+  read — is bounded even when `ResponseHeaderTimeout` does not fire (e.g. slow
+  streaming body after headers arrive).
+
 ## [0.1.2] - 2026-06-20
 
 ### Fixed
