@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -62,6 +63,12 @@ func newS3Client(cfg *config, logger *logger) (*s3Client, error) {
 		awsconfig.WithHTTPClient(&http.Client{Transport: transport}),
 	}
 
+	// Log proxy environment so CI logs confirm whether Garage traffic bypasses
+	// the restricted proxy. NO_PROXY must contain garage.garage.svc.cluster.local
+	// (without http:// prefix) for Go's ProxyFromEnvironment to honour it.
+	logger.logf("HTTP_PROXY=%q HTTPS_PROXY=%q NO_PROXY=%q",
+		os.Getenv("HTTP_PROXY"), os.Getenv("HTTPS_PROXY"), os.Getenv("NO_PROXY"))
+
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
@@ -111,10 +118,12 @@ func (c *s3Client) exists(key []byte) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
 	defer cancel()
 
+	t0 := time.Now()
 	_, err := c.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(objKey),
 	})
+	c.logger.logf("HEAD s3://%s/%s: %s (%v)", c.bucket, objKey, s3Result(err), time.Since(t0))
 	if err != nil {
 		if isNotFound(err) {
 			return false, nil
@@ -131,10 +140,12 @@ func (c *s3Client) get(key []byte) (io.ReadCloser, int64, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
 	defer cancel()
 
+	t0 := time.Now()
 	out, err := c.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(objKey),
 	})
+	c.logger.logf("GET s3://%s/%s: %s (%v)", c.bucket, objKey, s3Result(err), time.Since(t0))
 	if err != nil {
 		if isNotFound(err) {
 			return nil, 0, false, nil
@@ -185,7 +196,9 @@ func (c *s3Client) put(key []byte, value io.Reader, size int64, overwrite bool) 
 	ctx, cancel := context.WithTimeout(context.Background(), s3OpTimeout)
 	defer cancel()
 
+	t0 := time.Now()
 	_, err = c.client.PutObject(ctx, input)
+	c.logger.logf("PUT s3://%s/%s: %s (%v)", c.bucket, objKey, s3Result(err), time.Since(t0))
 	if err != nil {
 		if !overwrite && isPreconditionFailed(err) {
 			// The object already exists; treat as "not stored", not an error.
@@ -210,10 +223,12 @@ func (c *s3Client) remove(key []byte) (bool, error) {
 	delCtx, delCancel := context.WithTimeout(context.Background(), s3OpTimeout)
 	defer delCancel()
 
+	t0 := time.Now()
 	_, err = c.client.DeleteObject(delCtx, &s3.DeleteObjectInput{
 		Bucket: aws.String(c.bucket),
 		Key:    aws.String(objKey),
 	})
+	c.logger.logf("DELETE s3://%s/%s: %s (%v)", c.bucket, objKey, s3Result(err), time.Since(t0))
 	if err != nil {
 		return false, err
 	}
@@ -259,4 +274,13 @@ func hasHTTPStatus(err error, status int) bool {
 		return respErr.HTTPStatusCode() == status
 	}
 	return false
+}
+
+// s3Result returns "ok" for nil errors and the error string otherwise.
+// Used to produce a single log line after each S3 call.
+func s3Result(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	return err.Error()
 }

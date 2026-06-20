@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.4] - 2026-06-20
+
+### Added
+
+- Log `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` at startup so CI logs
+  immediately confirm whether Garage traffic bypasses the restricted proxy.
+- Log elapsed time and result (`ok` or error string) after every S3 call
+  (`GET`, `PUT`, `HEAD`, `DELETE`). Example: `GET s3://ccache/tt-metal/…: ok (47ms)`.
+  On timeout the result is the full error message, making connectivity
+  failures immediately visible without waiting for the 21-minute step deadline.
+
 ## [0.1.3] - 2026-06-20
 
 ### Fixed
