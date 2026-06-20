@@ -36,9 +36,18 @@ func parseConfig(logger *logger) (*config, error) {
 	}
 	logger.logf("IPC endpoint: %s", ipcEndpoint)
 
+	// Use AWS_DEFAULT_REGION as the initial region so the fallback is in place even if
+	// CRSH attrs are not delivered (observed: CRSH_NUM_ATTR=0 when ccache sends no attrs).
+	// CRSH attr |region=...| will override this if attrs are received.
+	initialRegion := defaultRegion
+	if v := os.Getenv("AWS_DEFAULT_REGION"); v != "" {
+		initialRegion = v
+	} else if v := os.Getenv("AWS_REGION"); v != "" {
+		initialRegion = v
+	}
 	cfg := &config{
 		IPCEndpoint: ipcEndpoint,
-		Region:      defaultRegion,
+		Region:      initialRegion,
 	}
 
 	urlStr := os.Getenv("CRSH_URL")
