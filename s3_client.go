@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -120,10 +121,17 @@ func (c *s3Client) put(key []byte, value io.Reader, size int64, overwrite bool) 
 	objKey := c.objectKey(key)
 	c.logger.logf("PUT s3://%s/%s (%d bytes, overwrite=%v)", c.bucket, objKey, size, overwrite)
 
+	// Buffer the body: the CRSH socket stream is not seekable, but the AWS SDK
+	// needs to seek it to compute the SigV4 payload hash over plain HTTP.
+	buf, err := io.ReadAll(value)
+	if err != nil {
+		return false, fmt.Errorf("failed to buffer put body: %w", err)
+	}
+
 	input := &s3.PutObjectInput{
 		Bucket:        aws.String(c.bucket),
 		Key:           aws.String(objKey),
-		Body:          value,
+		Body:          bytes.NewReader(buf),
 		ContentLength: aws.Int64(size),
 	}
 	if !overwrite {
@@ -132,7 +140,7 @@ func (c *s3Client) put(key []byte, value io.Reader, size int64, overwrite bool) 
 		input.IfNoneMatch = aws.String("*")
 	}
 
-	_, err := c.client.PutObject(context.Background(), input)
+	_, err = c.client.PutObject(context.Background(), input)
 	if err != nil {
 		if !overwrite && isPreconditionFailed(err) {
 			// The object already exists; treat as "not stored", not an error.
